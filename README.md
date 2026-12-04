@@ -3,7 +3,8 @@
 Tenant onboarding orchestrator for a multi-tenant Shopify analytics platform. Given a brand's
 Shopify app credentials, it provisions everything that brand needs — OAuth access token, a
 dedicated MySQL database, an API key, tenant/pipeline config records — and then backfills ~60 days
-of analytics data into the new database. It also handles tenant teardown.
+of analytics data into the new database. If any step fails, everything the job created is
+rolled back. It also handles tenant teardown.
 
 One HTTP call in, a fully onboarded and backfilled tenant out.
 
@@ -22,7 +23,9 @@ Both processes run from the same image; `docker-compose.yml` starts one of each.
 Both routes require the header `x-pipeline-key: $PIPELINE_AUTH_HEADER`.
 
 - `POST /tenant/onboard` → `202` `{status, job_id, brand_id}`. Enqueues; returns immediately.
-  `409` if that `brand_id` already has an in-flight job.
+  `409` if that `brand_id` (or another job for the same database name) is already in flight, or
+  if the brand already exists anywhere (database, `master.brands`, tenants, pipelinecreds); the
+  `reasons` field says which. `503` if that existence check can't reach MySQL/Mongo.
   Body: `brand_id`, `brand_name`, `client_id`, `client_secret`, `shop_name` (required);
   `code`, `brand_url`, `website_url`, `app_id_mapping` (optional).
 - `DELETE /tenant/{brand_id}` → `200`. Runs **synchronously in the API process** (not queued).
@@ -52,11 +55,13 @@ Both routes require the header `x-pipeline-key: $PIPELINE_AUTH_HEADER`.
 │  worker_service.py: N threads (PARALLEL_WORKERS), each BLPOP → run_pipeline  │
 └───────────────────────────────────────────────┘
    │
-   ▼  orchestrator.run_pipeline(job)  — sequential, fail-fast, NUM_OF_RETRIES per step
+   ▼  orchestrator.run_pipeline(job)  — sequential, fail-fast, NUM_OF_RETRIES per step,
+   │                                   rolls back everything on failure (see "Rollback")
    │
    │   payload is built once by workflow.ensure_workflow_payloads() into
    │   `tenant_payload` + `pipelinecreds_payload`, then threaded through every step
    │
+   ├─ 0  pre-flight                    tenant_cleanup.brand_exists → abort if anything exists
    ├─ 1  generate_access_token.py     Shopify OAuth  → access_token
    │     fetch_shop_currency.py       GET /shop.json → currency + iana_timezone
    ├─ 2  clone_database.py            MySQL: CREATE DATABASE <BRAND> + CREATE TABLE … LIKE
@@ -77,6 +82,33 @@ Both routes require the header `x-pipeline-key: $PIPELINE_AUTH_HEADER`.
  Redis job hash → status=succeeded|failed;  active lock released
  Every step boundary is also POSTed as a log line to each URL in LOGS_URL
 ```
+
+### Rollback (`services/rollback.py`)
+
+A failed job undoes everything it created, so it can simply be re-submitted.
+
+- **Pre-flight (step 0)** refuses any brand that already has a database, a `master.brands` row,
+  or a tenants/pipelinecreds document. The API checks too (→ `409`); the worker's check is the
+  authoritative one. So rollback only ever removes resources this job created.
+- Before each step runs, it records the undo actions for what it is about to create. Actions are
+  plain JSON stored on the job hash (`rollback_actions`), so a partly finished step is covered and
+  a restarted worker can replay them.
+- On failure the actions run newest-first; each runs independently and is idempotent. The outcome
+  is written to the job hash as `rollback_status` (`none` | `completed` | `partial`) and
+  `rollback_errors`, and every line goes to `LOGS_URL`. On `partial`, finish cleanup with
+  `DELETE /tenant/{brand_id}`.
+
+| Step | Undo |
+|---|---|
+| 1 access token | nothing stored yet (the token lives in the step 4/5 docs) |
+| 2 clone DB | `DROP DATABASE`, delete the `master.brands` row |
+| 3 speed token | `$pull` the website URL from `pagespeed_brands.brands` (delete the doc if this job created it) |
+| 4 tenant record | delete `arch-auth.tenants` doc matching brand id **and** database |
+| 5 pipelinecreds | delete `arch-auth.pipelinecreds` doc(s) matching brand id **and** `db_database` (ARCH and SPEED clusters); this also removes the stored `access_token` and `speed_key` |
+| 6–9 backfills | covered by dropping the database |
+
+Not undone: QStash alerts already published during steps 6–9, and the speed key / Shopify
+token are not revoked at their source APIs; they are just no longer stored anywhere.
 
 ### Where each backfill step gets its config
 
@@ -106,7 +138,9 @@ via staging tables merged into the main tables.
 
 ### Deletion flow
 
-`DELETE /tenant/{brand_id}` → `scripts/delete_tenant_logic.py`: look up the brand in
+`DELETE /tenant/{brand_id}` → `scripts/delete_tenant_logic.py` (built on the same
+`scripts/tenant_cleanup.py` functions as rollback, with looser "match any identifier" Mongo
+filters): look up the brand in
 `master.brands` → `DROP DATABASE` → delete the `master.brands` row → delete from Mongo
 (`arch-auth.tenants`, `arch-auth.pipelinecreds` on both clusters, `pagespeed_brands.brands`).
 MySQL is authoritative; Mongo failures are logged but do not fail the request.
@@ -134,12 +168,17 @@ All via environment (`.env` at repo root, loaded by `python-dotenv`).
 `DB_USER`, `MASTER_DB`, `READ_REPLICA`, `API_VERSION`, `GET_BRANDS_API`, `CREATE_TENANT_API`,
 `CREATE_PIPELINECREDS_API`, `GET_SPEED_TOKEN_API`, `ARCH_DB_URI`, `SPEED_DB_URI`.
 
-**Tuning:** `PORT` (default 8000), `PARALLEL_WORKERS` (default 1), `NUM_OF_RETRIES` (default 0),
+**Tuning:** `PORT` (default 8000; compose sets 8001), `PARALLEL_WORKERS` (default 1), `NUM_OF_RETRIES` (default 0),
+`ACTIVE_LOCK_TTL` (per-brand job lock expiry, seconds, default 21600),
 `PRODUCTS_PIPELINE_DATE_RANGE` (7), `BACKFILL_CONCURRENCY` (5), `BATCH_SIZE` (1000),
 `SHOPIFYQL_TIMEZONE` (Asia/Kolkata), `LOGS_URL` (single URL or JSON array).
 
-**Cloning creds:** `MYSQL_ROOT_HOST` / `MYSQL_ROOT_USER` / `MYSQL_ROOT_PASSWORD` — step 2 needs
-CREATE DATABASE rights and falls back to `DB_*` if unset.
+**Cloning creds:** `MYSQL_ROOT_HOST` / `MYSQL_ROOT_USER` / `MYSQL_ROOT_PASSWORD` — step 2, rollback
+and deletion need CREATE/DROP DATABASE rights; they fall back to `DB_*` if unset.
+`TEMPLATE_DB` pins the schema source for step 2 (default: newest `master.brands` row).
+
+**Mongo:** `ARCH_DB_URI` should include the database name (e.g. `.../arch-auth?...`); if it
+doesn't, `arch-auth` is used.
 
 **TLS:** `DB_TLS_CA_MODE` (`certifi` | `rds` | `custom` | `none`), `RDS_CA_PATH` /
 `RDS_CA_BUNDLE_B64`, `CUSTOM_CA_PATH` / `CUSTOM_CA_BUNDLE_B64`, `DB_SSL_VERIFY_CERT`,
@@ -147,7 +186,8 @@ CREATE DATABASE rights and falls back to `DB_*` if unset.
 
 **Optional:** `QSTASH_TOKEN`, `QSTASH_COMPLETION_TOKEN`, `ALERTS_WEBHOOK_URL`,
 `TEST_MODE=true` (disables SSL and QStash, reads per-brand config from `*_<index>` env vars
-instead of the tenant API).
+instead of the tenant API, and enables `ONBOARDING_FAIL_AFTER_STEP=N`, which fails a job after
+step N to exercise rollback).
 
 ## Running
 
@@ -158,6 +198,10 @@ docker compose up --build           # API on :8002 → container $PORT, plus one
 # or locally, from the repo root, with PYTHONPATH covering both roots:
 PYTHONPATH=.:services/deployment-service python services/deployment-service/main.py
 PYTHONPATH=.:services/deployment-service python services/deployment-service/main_worker.py
+
+# unit tests (no external services needed)
+pip install -r services/deployment-service/requirements-dev.txt
+cd services/deployment-service && python -m pytest tests
 
 # smoke test
 curl -X POST localhost:8002/tenant/onboard -H 'content-type: application/json' \
@@ -173,10 +217,13 @@ services/deployment-service/
     api_service.py             FastAPI routes, auth, encryption, enqueue
     onboarding_queue.py        Redis queue + job status + per-brand dedupe
     worker_service.py          threaded BLPOP loop
-    orchestrator.py            the 9 steps, retries, external logging
+    orchestrator.py            pre-flight + the 9 steps, retries, rollback, external logging
+    rollback.py                undo-action log, persisted on the job hash
     workflow.py                payload construction + state constants
   scripts/                     one module per step, each exposing process_event(data)
     backfill_common.py         shared IST date-window helpers
+    tenant_cleanup.py          idempotent teardown + brand_exists (used by rollback and DELETE)
+  tests/                       pytest suite; external services are stubbed
 shared/utils/                  encryption.py (AES-256-CBC), logger.py
 assets/                        reference implementations the backfills were ported from
                                (Node product pipelines, the standalone Python ETL, the
@@ -186,20 +233,21 @@ delete_tenant.py               CLI wrapper around the deletion logic
 
 ## Notes / gotchas
 
-- **Not resumable.** A failed step aborts the job; earlier steps' side effects (created database,
-  tenant record) remain. Re-running is an idempotent-ish retry — most writes are
-  `CREATE … IF NOT EXISTS` / upserts — but nothing rolls back. The `STATE_*` constants in
-  `workflow.py` are only set on the in-memory dict; they are not persisted anywhere.
+- **Not resumable, but rolled back.** A failed step aborts the job and the rollback removes what
+  the job created; re-submit to try again. The `STATE_*` constants in `workflow.py` are only set on
+  the in-memory dict.
 - **Queue durability.** `BLPOP` removes the payload before the pipeline runs, so a worker crash
-  mid-pipeline loses the job (the Redis hash keeps its `running` status and the active lock is
-  never released, blocking re-onboarding of that brand until the key is cleared).
+  mid-pipeline loses the job itself. On restart the worker marks such `running` jobs failed,
+  replays their persisted rollback actions and releases their locks. Locks also expire after
+  `ACTIVE_LOCK_TTL`.
 - **Step 2 picks its schema source dynamically** — the most recently inserted row in
-  `master.brands`. A malformed newest tenant propagates into every subsequent onboarding.
+  `master.brands`, unless `TEMPLATE_DB` is set. A malformed newest tenant propagates into every
+  subsequent onboarding; set `TEMPLATE_DB` to avoid that. Step 2 now fails if any table fails to
+  clone (views are skipped, as before).
 - **`shared/` is imported as a top-level package**, so `PYTHONPATH` must include the repo root
   *and* `services/deployment-service`. The Dockerfile sets `PYTHONPATH=/app`; the scripts also
   patch `sys.path` themselves.
-- `docker-compose.yml` maps host `8002` → container `8001`, but `api_service.py` defaults to
-  `8000` — set `PORT=8001` in `.env` or the published port won't reach the app.
+- `docker-compose.yml` maps host `8002` → container `8001` and sets `PORT=8001` for the API.
 - Secrets are stored encrypted (`client_id`, `client_secret`, `speed_key`, `db_password`,
   `access_token`) and decrypted at point of use. `decrypt` accepts both the `iv:ciphertext` and
   raw base64 formats, and falls back to a NULL-padded key for values written by the Node APIs.

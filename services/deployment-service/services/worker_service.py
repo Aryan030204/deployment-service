@@ -4,6 +4,7 @@ import time
 
 from services.onboarding_queue import OnboardingQueue
 from services.orchestrator import run_pipeline
+from services.rollback import rollback_fields, run_rollback
 from shared.utils.logger import get_logger
 
 
@@ -23,7 +24,7 @@ def _worker_loop(queue: OnboardingQueue, stop_event: threading.Event, worker_id:
             logger.info(f"[job_id={job_id}][brand_id={brand_id}] Picked onboarding job")
             queue.mark_running(job_id)
 
-            ok = run_pipeline(job)
+            ok = run_pipeline(job, queue=queue)
             queue.mark_finished(job_id, "succeeded" if ok else "failed", "" if ok else "Pipeline returned failed status")
         except Exception as exc:
             job_id = ""
@@ -37,6 +38,12 @@ def _worker_loop(queue: OnboardingQueue, stop_event: threading.Event, worker_id:
             time.sleep(1)
 
 
+def _rollback_orphan(job_id: str, actions: list) -> dict:
+    logger.warning(f"[job_id={job_id}] Rolling back {len(actions)} action(s) of orphaned job")
+    ok, errors = run_rollback(actions, lambda msg: logger.info(f"[job_id={job_id}] {msg}"))
+    return rollback_fields(actions, ok, errors)
+
+
 def run_worker() -> None:
     redis_uri = os.getenv("REDIS_URI")
     if not redis_uri:
@@ -47,7 +54,7 @@ def run_worker() -> None:
         raise RuntimeError("PARALLEL_WORKERS must be >= 1")
 
     queue = OnboardingQueue(redis_uri)
-    recovered = queue.recover_orphaned_jobs()
+    recovered = queue.recover_orphaned_jobs(rollback=_rollback_orphan)
     if recovered:
         logger.warning(f"Recovered {recovered} orphaned onboarding job(s) from a previous worker run")
     stop_event = threading.Event()

@@ -20,6 +20,11 @@ def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default)
 
 
+def tenant_db_name(brand_name) -> str:
+    """The tenant's MySQL database name. Single source of truth for this convention."""
+    return str(brand_name).upper() if brand_name else ""
+
+
 def ensure_workflow_payloads(event: dict) -> dict:
     data = deepcopy(event)
 

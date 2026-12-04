@@ -1,11 +1,13 @@
 import os
 import json
 import ast
-import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, TypeVar
+
 import requests
-from typing import Any, Callable, Dict, TypeVar
 
 from shared.utils.logger import get_logger
+from services.rollback import RollbackLog
 from services.workflow import (
     STATE_INITIATED,
     STATE_ACCESS_TOKEN_GENERATED,
@@ -26,9 +28,10 @@ from services.workflow import (
     set_speed_key,
 )
 
+from scripts import tenant_cleanup
 from scripts.generate_access_token import process_event as process_access_token
 from scripts.fetch_shop_currency import process_event as process_shop_metadata
-from scripts.clone_database import process_event as process_clone_db
+from scripts.clone_database import process_event as process_clone_db, resolve_target_db
 from scripts.generate_speed_token import process_event as process_speed_token
 from scripts.create_tenant_record import process_event as process_tenant_record
 from scripts.create_pipelinecreds import process_event as process_pipelinecreds
@@ -39,6 +42,12 @@ from scripts.backfill_utm_aggregation import process_event as process_utm_aggreg
 
 logger = get_logger("deployment-service.orchestrator")
 T = TypeVar("T")
+
+TOTAL_STEPS = 9
+
+
+class StepFailed(Exception):
+    """A pipeline step gave up (after retries). The message is the user-facing reason."""
 
 
 def _send_external_log(brand_id: str, brand_name: str, message: str) -> None:
@@ -96,6 +105,16 @@ def _num_retries() -> int:
     return max(0, value)
 
 
+def _forced_failure_step() -> int:
+    """TEST_MODE-only hook: ONBOARDING_FAIL_AFTER_STEP=N fails the job after step N."""
+    if os.getenv("TEST_MODE", "false").strip().lower() != "true":
+        return 0
+    try:
+        return int(os.getenv("ONBOARDING_FAIL_AFTER_STEP", "0").strip() or 0)
+    except ValueError:
+        return 0
+
+
 def _run_with_retries(
     action: Callable[[], T],
     *,
@@ -131,255 +150,235 @@ def _run_with_retries(
     return None
 
 
-def run_pipeline(initial_data: Dict[str, Any]) -> bool:
+# ---------------------------------------------------------------------------
+# Steps
+#
+# Each step has:
+#   run(data, retry) -> data     raises StepFailed on failure
+#   undo(data) -> [actions]      undo actions to record BEFORE run() starts, so a
+#                                half-finished step is rolled back too
+# `retry(fn, label)` wraps fn in _run_with_retries for this job.
+# ---------------------------------------------------------------------------
+
+Retry = Callable[[Callable[[], Any], str], Any]
+
+
+@dataclass
+class Step:
+    number: int
+    title: str
+    done: str
+    state: str
+    run: Callable[[dict, Retry], dict]
+    undo: Callable[[dict], List[dict]] = field(default=lambda data: [])
+
+
+def _run_access_token(data: dict, retry: Retry) -> dict:
+    access_token = retry(lambda: process_access_token(data), "Step 1 access token generation")
+    if not access_token:
+        raise StepFailed("Access token generation failed")
+    data = set_access_token(data, access_token)
+
+    shop_metadata = retry(lambda: process_shop_metadata(data), "Step 1 shop metadata fetch")
+    if not shop_metadata:
+        raise StepFailed("Shop metadata fetch failed")
+    shop_currency = str(shop_metadata.get("shop_currency") or "").strip().upper()
+    store_timezone = str(shop_metadata.get("store_timezone") or "").strip()
+    if not shop_currency or not store_timezone:
+        raise StepFailed("Shop metadata incomplete")
+
+    data["_step_notes"] = [f"Shop currency fetched: {shop_currency}", f"Shop timezone fetched: {store_timezone}"]
+    data = set_shop_currency(data, shop_currency)
+    return set_store_timezone(data, store_timezone)
+
+
+def _run_clone_db(data: dict, retry: Retry) -> dict:
+    if not retry(lambda: process_clone_db(data), "Step 2 database clone"):
+        raise StepFailed("Database cloning failed")
+    return data
+
+
+def _undo_clone_db(data: dict) -> List[dict]:
+    db = resolve_target_db(data)
+    return [
+        {"action": "drop_database", "db": db},
+        {"action": "delete_master_brand", "brand_id": data.get("brand_id"), "db": db},
+    ]
+
+
+def _run_speed_token(data: dict, retry: Retry) -> dict:
+    speed_key = retry(lambda: process_speed_token(data), "Step 3 speed token generation")
+    if not speed_key:
+        raise StepFailed("Speed token generation failed")
+    return set_speed_key(data, speed_key)
+
+
+def _undo_speed_token(data: dict) -> List[dict]:
+    # The speed key itself is retired when step 5's pipelinecreds doc is deleted.
+    # Here we only undo the pagespeed URL upsert, and only what this job adds.
+    brand_name = data.get("brand_name")
+    url = data.get("website_url")
+    if not (brand_name and url):
+        return []
+    try:
+        state = tenant_cleanup.pagespeed_state(brand_name, url)
+    except Exception as exc:
+        logger.warning(f"Could not snapshot pagespeed state for {brand_name}; URL will not be rolled back: {exc}")
+        return []
+    if state["url_existed"]:
+        return []
+    return [{"action": "remove_pagespeed_url", "brand_name": brand_name, "url": url, **state}]
+
+
+def _run_tenant_record(data: dict, retry: Retry) -> dict:
+    if not retry(lambda: process_tenant_record(data), "Step 4 tenant record creation"):
+        raise StepFailed("Tenant record creation failed")
+    return data
+
+
+def _undo_tenant_record(data: dict) -> List[dict]:
+    return [{"action": "delete_tenant_doc", "brand_id": data.get("brand_id"), "db": data["tenant_payload"]["database"]}]
+
+
+def _run_pipelinecreds(data: dict, retry: Retry) -> dict:
+    if not retry(lambda: process_pipelinecreds(data), "Step 5 pipeline credentials creation"):
+        raise StepFailed("Pipeline credentials creation failed")
+    return data
+
+
+def _undo_pipelinecreds(data: dict) -> List[dict]:
+    return [{
+        "action": "delete_pipelinecreds_doc",
+        "brand_id": data.get("brand_id"),
+        "db": data["pipelinecreds_payload"]["db_database"],
+    }]
+
+
+def _simple(fn: Callable[[dict], Any], label: str, failure: str) -> Callable[[dict, Retry], dict]:
+    def run(data: dict, retry: Retry) -> dict:
+        if not retry(lambda: fn(data), label):
+            raise StepFailed(failure)
+        return data
+    return run
+
+
+# Steps 6–9 only write rows into the tenant database, which step 2's
+# drop_database already covers, so they record no undo actions of their own.
+STEPS: List[Step] = [
+    Step(1, "Generating Shopify access token", "Access token generated and shop metadata resolved",
+         STATE_ACCESS_TOKEN_GENERATED, _run_access_token),
+    Step(2, "Cloning database", "Database cloned",
+         STATE_DATABASE_CREATED, _run_clone_db, _undo_clone_db),
+    Step(3, "Generating speed token", "Speed token generated",
+         STATE_SPEED_KEY_GENERATED, _run_speed_token, _undo_speed_token),
+    Step(4, "Creating tenant record", "Tenant record created",
+         STATE_TENANT_RECORD_CREATED, _run_tenant_record, _undo_tenant_record),
+    Step(5, "Creating pipeline credentials", "Pipeline credentials created",
+         STATE_PIPELINE_CREDENTIALS_CREATED, _run_pipelinecreds, _undo_pipelinecreds),
+    Step(6, "Starting main data backfill", "Main data backfill finished",
+         STATE_MAIN_BACKFILL_COMPLETED,
+         _simple(process_main_backfill_event, "Step 6 main data backfill", "Main data backfill failed")),
+    Step(7, "Starting products pipeline backfill", "Products pipeline backfill finished",
+         STATE_PRODUCTS_PIPELINE_BACKFILL_COMPLETED,
+         _simple(process_products_pipeline_backfill, "Step 7 products pipeline backfill",
+                 "Products pipeline backfill failed")),
+    Step(8, "Starting hourly product backfill", "Hourly product backfill finished",
+         STATE_HOURLY_PRODUCTS_BACKFILL_COMPLETED,
+         _simple(process_hourly_products_backfill, "Step 8 hourly product backfill",
+                 "Hourly product backfill failed")),
+    Step(9, "Starting UTM aggregation backfill", "UTM aggregation backfill finished",
+         STATE_UTM_AGGREGATION_BACKFILL_COMPLETED,
+         _simple(process_utm_aggregation_backfill, "Step 9 UTM aggregation backfill",
+                 "UTM aggregation backfill failed")),
+]
+
+
+# ---------------------------------------------------------------------------
+# Pipeline
+# ---------------------------------------------------------------------------
+
+def run_pipeline(initial_data: Dict[str, Any], queue=None) -> bool:
+    """Run all steps. On failure, undo everything this job created. Returns success.
+
+    `queue` (OnboardingQueue) is optional; when given, undo actions are persisted on
+    the job hash (for crash recovery) and the rollback outcome is written there too.
+    """
     brand_id = str(initial_data.get("brand_id", "unknown"))
     brand_name = initial_data.get("brand_name", "Unknown Brand")
     job_id = str(initial_data.get("job_id", "")).strip()
     log_prefix = _prefix(job_id)
 
-    start_msg = f"{log_prefix}Starting pipeline for {brand_name}"
-    print(f"\n{start_msg}")
-    _send_external_log(brand_id, brand_name, start_msg)
+    def announce(msg: str) -> None:
+        full = f"{log_prefix}{msg}"
+        print(full)
+        _send_external_log(brand_id, brand_name, full)
 
+    def retry(fn: Callable[[], Any], label: str) -> Any:
+        return _run_with_retries(fn, step_label=label, brand_id=brand_id, brand_name=brand_name, log_prefix=log_prefix)
+
+    announce(f"Starting pipeline for {brand_name}")
+
+    # Step 0: pre-flight. Refuse to touch a brand that already has any resources, so
+    # rollback can only ever remove what this job created. Nothing to roll back here.
     try:
-        step1_msg = f"{log_prefix}Step 1/9: Generating Shopify access token"
-        print(step1_msg)
-        _send_external_log(brand_id, brand_name, step1_msg)
-
         data = ensure_workflow_payloads(initial_data)
         data["state"] = STATE_INITIATED
-
-        access_token = _run_with_retries(
-            lambda: process_access_token(data),
-            step_label="Step 1 access token generation",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        )
-        if not access_token:
-            err_msg = f"{log_prefix}Failed at Step 1: Access token generation failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data = set_access_token(data, access_token)
-        shop_metadata = _run_with_retries(
-            lambda: process_shop_metadata(data),
-            step_label="Step 1 shop metadata fetch",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        )
-        if not shop_metadata:
-            err_msg = f"{log_prefix}Failed at Step 1: Shop metadata fetch failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        shop_currency = str(shop_metadata.get("shop_currency") or "").strip().upper()
-        store_timezone = str(shop_metadata.get("store_timezone") or "").strip()
-        if not shop_currency or not store_timezone:
-            err_msg = f"{log_prefix}Failed at Step 1: Shop metadata incomplete"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        currency_msg = f"{log_prefix}Shop currency fetched: {shop_currency}"
-        print(currency_msg)
-        _send_external_log(brand_id, brand_name, currency_msg)
-        timezone_msg = f"{log_prefix}Shop timezone fetched: {store_timezone}"
-        print(timezone_msg)
-        _send_external_log(brand_id, brand_name, timezone_msg)
-        data = set_shop_currency(data, shop_currency)
-        data = set_store_timezone(data, store_timezone)
-        data["state"] = STATE_ACCESS_TOKEN_GENERATED
-        ok_msg = f"{log_prefix}Step 1 Complete: Access token generated and shop metadata resolved"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step2_msg = f"{log_prefix}Step 2/9: Cloning database"
-        print(step2_msg)
-        _send_external_log(brand_id, brand_name, step2_msg)
-
-        if not _run_with_retries(
-            lambda: process_clone_db(data),
-            step_label="Step 2 database clone",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        ):
-            err_msg = f"{log_prefix}Failed at Step 2: Database cloning failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data["state"] = STATE_DATABASE_CREATED
-        ok_msg = f"{log_prefix}Step 2 Complete: Database cloned"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step3_msg = f"{log_prefix}Step 3/9: Generating speed token"
-        print(step3_msg)
-        _send_external_log(brand_id, brand_name, step3_msg)
-
-        speed_key = _run_with_retries(
-            lambda: process_speed_token(data),
-            step_label="Step 3 speed token generation",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        )
-        if not speed_key:
-            err_msg = f"{log_prefix}Failed at Step 3: Speed token generation failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data = set_speed_key(data, speed_key)
-        data["state"] = STATE_SPEED_KEY_GENERATED
-        ok_msg = f"{log_prefix}Step 3 Complete: Speed token generated"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step4_msg = f"{log_prefix}Step 4/9: Creating tenant record"
-        print(step4_msg)
-        _send_external_log(brand_id, brand_name, step4_msg)
-
-        if not _run_with_retries(
-            lambda: process_tenant_record(data),
-            step_label="Step 4 tenant record creation",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        ):
-            err_msg = f"{log_prefix}Failed at Step 4: Tenant record creation failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data["state"] = STATE_TENANT_RECORD_CREATED
-        ok_msg = f"{log_prefix}Step 4 Complete: Tenant record created"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step5_msg = f"{log_prefix}Step 5/9: Creating pipeline credentials"
-        print(step5_msg)
-        _send_external_log(brand_id, brand_name, step5_msg)
-
-        if not _run_with_retries(
-            lambda: process_pipelinecreds(data),
-            step_label="Step 5 pipeline credentials creation",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        ):
-            err_msg = f"{log_prefix}Failed at Step 5: Pipeline credentials creation failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data["state"] = STATE_PIPELINE_CREDENTIALS_CREATED
-        ok_msg = f"{log_prefix}Step 5 Complete: Pipeline credentials created"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step6_msg = f"{log_prefix}Step 6/9: Starting main data backfill"
-        print(step6_msg)
-        _send_external_log(brand_id, brand_name, step6_msg)
-
-        if not _run_with_retries(
-            lambda: process_main_backfill_event(data),
-            step_label="Step 6 main data backfill",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        ):
-            err_msg = f"{log_prefix}Failed at Step 6: Main data backfill failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data["state"] = STATE_MAIN_BACKFILL_COMPLETED
-        ok_msg = f"{log_prefix}Step 6 Complete: Main data backfill finished"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step7_msg = f"{log_prefix}Step 7/9: Starting products pipeline backfill"
-        print(step7_msg)
-        _send_external_log(brand_id, brand_name, step7_msg)
-
-        if not _run_with_retries(
-            lambda: process_products_pipeline_backfill(data),
-            step_label="Step 7 products pipeline backfill",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        ):
-            err_msg = f"{log_prefix}Failed at Step 7: Products pipeline backfill failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data["state"] = STATE_PRODUCTS_PIPELINE_BACKFILL_COMPLETED
-        ok_msg = f"{log_prefix}Step 7 Complete: Products pipeline backfill finished"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step8_msg = f"{log_prefix}Step 8/9: Starting hourly product backfill"
-        print(step8_msg)
-        _send_external_log(brand_id, brand_name, step8_msg)
-
-        if not _run_with_retries(
-            lambda: process_hourly_products_backfill(data),
-            step_label="Step 8 hourly product backfill",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        ):
-            err_msg = f"{log_prefix}Failed at Step 8: Hourly product backfill failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data["state"] = STATE_HOURLY_PRODUCTS_BACKFILL_COMPLETED
-        ok_msg = f"{log_prefix}Step 8 Complete: Hourly product backfill finished"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        step9_msg = f"{log_prefix}Step 9/9: Starting UTM aggregation backfill"
-        print(step9_msg)
-        _send_external_log(brand_id, brand_name, step9_msg)
-
-        if not _run_with_retries(
-            lambda: process_utm_aggregation_backfill(data),
-            step_label="Step 9 UTM aggregation backfill",
-            brand_id=brand_id,
-            brand_name=brand_name,
-            log_prefix=log_prefix,
-        ):
-            err_msg = f"{log_prefix}Failed at Step 9: UTM aggregation backfill failed"
-            print(err_msg)
-            _send_external_log(brand_id, brand_name, err_msg)
-            return False
-
-        data["state"] = STATE_UTM_AGGREGATION_BACKFILL_COMPLETED
-        ok_msg = f"{log_prefix}Step 9 Complete: UTM aggregation backfill finished"
-        print(ok_msg)
-        _send_external_log(brand_id, brand_name, ok_msg)
-
-        data["state"] = STATE_DATA_BACKFILL_COMPLETED
-
-        time.sleep(2)
-        data["state"] = STATE_TENANT_ADDED
-        final_msg = f"{log_prefix}Pipeline successfully completed for {brand_name}"
-        print(final_msg)
-        _send_external_log(brand_id, brand_name, final_msg)
-        logger.info(final_msg)
-        return True
-
+        existing = tenant_cleanup.brand_exists(brand_id, resolve_target_db(data))
     except Exception as exc:
-        err_msg = f"{log_prefix}Critical error in pipeline for {brand_name}: {exc}"
-        print(err_msg)
-        _send_external_log(brand_id, brand_name, err_msg)
-        logger.exception(f"Pipeline failed for {brand_name}")
+        announce(f"Failed at pre-flight check: could not verify brand is new: {exc}")
+        logger.exception(f"Pre-flight check failed for {brand_name}")
         return False
+    if existing:
+        announce(f"Failed at pre-flight check: brand already exists ({'; '.join(existing)}). Nothing was changed.")
+        return False
+
+    rollback = RollbackLog(queue, job_id)
+    current = 0
+    forced_fail_after = _forced_failure_step()
+    try:
+        for step in STEPS:
+            current = step.number
+            announce(f"Step {step.number}/{TOTAL_STEPS}: {step.title}")
+            for action in step.undo(data):
+                rollback.record(action)
+            data = step.run(data, retry)
+            for note in data.pop("_step_notes", []):
+                announce(note)
+            data["state"] = step.state
+            announce(f"Step {step.number} Complete: {step.done}")
+            if forced_fail_after == step.number:
+                raise StepFailed(f"Forced failure after step {step.number} (ONBOARDING_FAIL_AFTER_STEP)")
+    except StepFailed as exc:
+        announce(f"Failed at Step {current}: {exc}")
+        _rollback(rollback, announce)
+        return False
+    except Exception as exc:
+        announce(f"Critical error in pipeline for {brand_name}: {exc}")
+        logger.exception(f"Pipeline failed for {brand_name}")
+        _rollback(rollback, announce)
+        return False
+
+    data["state"] = STATE_DATA_BACKFILL_COMPLETED
+    data["state"] = STATE_TENANT_ADDED
+    final_msg = f"Pipeline successfully completed for {brand_name}"
+    announce(final_msg)
+    logger.info(f"{log_prefix}{final_msg}")
+    return True
+
+
+def _rollback(rollback: RollbackLog, announce: Callable[[str], None]) -> None:
+    if not rollback.actions:
+        announce("Rollback: nothing to undo")
+        rollback.execute(announce)  # still records rollback_status=none on the job
+        return
+    announce(f"Rollback: undoing {len(rollback.actions)} action(s) created by this job")
+    try:
+        ok, errors = rollback.execute(announce)
+    except Exception as exc:  # e.g. Redis down while writing the outcome
+        logger.exception("Rollback raised")
+        announce(f"Rollback: aborted with error: {exc}")
+        return
+    if ok:
+        announce("Rollback: completed, all resources created by this job were removed")
+    else:
+        announce(f"Rollback: PARTIAL, {len(errors)} action(s) failed; clean up manually: {errors}")

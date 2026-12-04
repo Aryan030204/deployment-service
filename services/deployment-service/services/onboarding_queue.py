@@ -1,13 +1,14 @@
 import json
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from redis import Redis
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from shared.utils.logger import get_logger
+from services.workflow import tenant_db_name
 
 
 logger = get_logger("deployment-service.queue")
@@ -15,6 +16,9 @@ logger = get_logger("deployment-service.queue")
 QUEUE_KEY = "deployment-service:onboarding:queue"
 JOB_KEY_PREFIX = "deployment-service:onboarding:job"
 ACTIVE_KEY_PREFIX = "deployment-service:onboarding:active"
+# Second lock on the tenant database name: two different brand_ids with the same
+# brand_name would otherwise race to create (and roll back) the same database.
+ACTIVE_DB_KEY_PREFIX = "deployment-service:onboarding:active-db"
 
 
 def _active_lock_ttl() -> int:
@@ -62,13 +66,25 @@ class OnboardingQueue:
     def _active_key(self, brand_id: str) -> str:
         return f"{ACTIVE_KEY_PREFIX}:{brand_id}"
 
+    def _active_db_key(self, db_name: str) -> str:
+        return f"{ACTIVE_DB_KEY_PREFIX}:{db_name}"
+
+    def _release_if_owner(self, key: str, job_id: str) -> None:
+        if self.client.get(key) == job_id:
+            self.client.delete(key)
+
     def enqueue(self, payload: Dict[str, Any]) -> str:
         brand_id = str(payload.get("brand_id") or "").strip()
         if not brand_id:
             raise ValueError("brand_id is required to enqueue an onboarding job")
 
+        db_name = tenant_db_name(payload.get("brand_name"))
+        if not db_name:
+            raise ValueError("brand_name is required to enqueue an onboarding job")
+
         active_key = self._active_key(brand_id)
-        existing_job_id = self.client.get(active_key)
+        active_db_key = self._active_db_key(db_name)
+        existing_job_id = self.client.get(active_key) or self.client.get(active_db_key)
         if existing_job_id:
             raise DuplicateJobError(brand_id, existing_job_id)
 
@@ -79,6 +95,9 @@ class OnboardingQueue:
 
         if not self.client.set(active_key, job_id, nx=True, ex=_active_lock_ttl()):
             raise DuplicateJobError(brand_id, self.client.get(active_key))
+        if not self.client.set(active_db_key, job_id, nx=True, ex=_active_lock_ttl()):
+            self._release_if_owner(active_key, job_id)
+            raise DuplicateJobError(brand_id, self.client.get(active_db_key))
 
         job_key = self._job_key(job_id)
         try:
@@ -88,6 +107,7 @@ class OnboardingQueue:
                     "job_id": job_id,
                     "brand_id": brand_id,
                     "brand_name": str(payload.get("brand_name") or ""),
+                    "db_name": db_name,
                     "status": "queued",
                     "queued_at": queued_at,
                     "payload": json.dumps(payload_with_job),
@@ -97,9 +117,8 @@ class OnboardingQueue:
             logger.info(f"Queued onboarding job {job_id} for brand_id={brand_id}")
             return job_id
         except Exception:
-            current_job_id = self.client.get(active_key)
-            if current_job_id == job_id:
-                self.client.delete(active_key)
+            self._release_if_owner(active_key, job_id)
+            self._release_if_owner(active_db_key, job_id)
             self.client.delete(job_key)
             raise
 
@@ -114,8 +133,14 @@ class OnboardingQueue:
         _, raw_payload = item
         return json.loads(raw_payload)
 
-    def recover_orphaned_jobs(self) -> int:
-        """Mark jobs left in 'running' by a dead worker as failed and release their brand locks.
+    def recover_orphaned_jobs(
+        self,
+        rollback: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, str]]] = None,
+    ) -> int:
+        """Fail jobs left in 'running' by a dead worker, roll them back, release their locks.
+
+        `rollback(job_id, actions)` replays the job's persisted undo actions and returns
+        the rollback_* fields to store on the job hash.
 
         Only safe when a single worker service owns the queue (jobs are popped, so a
         'running' job at startup can only belong to a previous, now-dead process).
@@ -125,10 +150,28 @@ class OnboardingQueue:
             if self.client.hget(job_key, "status") != "running":
                 continue
             job_id = job_key.rsplit(":", 1)[-1]
+            if rollback is not None:
+                actions = self.get_rollback_actions(job_id)
+                try:
+                    fields = rollback(job_id, actions)
+                except Exception as exc:
+                    logger.exception(f"Rollback of orphaned job {job_id} raised")
+                    fields = {"rollback_status": "partial", "rollback_errors": json.dumps([str(exc)])}
+                self.set_job_fields(job_id, fields)
             self.mark_finished(job_id, "failed", "worker restarted while job was running")
-            logger.warning(f"Recovered orphaned onboarding job {job_id}: marked failed, brand lock released")
+            logger.warning(f"Recovered orphaned onboarding job {job_id}: rolled back, marked failed, locks released")
             recovered += 1
         return recovered
+
+    def set_job_fields(self, job_id: str, fields: Dict[str, str]) -> None:
+        self.client.hset(self._job_key(job_id), mapping=fields)
+
+    def save_rollback_actions(self, job_id: str, actions: List[Dict[str, Any]]) -> None:
+        self.client.hset(self._job_key(job_id), "rollback_actions", json.dumps(actions))
+
+    def get_rollback_actions(self, job_id: str) -> List[Dict[str, Any]]:
+        raw = self.client.hget(self._job_key(job_id), "rollback_actions")
+        return json.loads(raw) if raw else []
 
     def mark_running(self, job_id: str) -> None:
         self.client.hset(
@@ -143,6 +186,7 @@ class OnboardingQueue:
         job_key = self._job_key(job_id)
         job_meta = self.client.hgetall(job_key)
         brand_id = job_meta.get("brand_id")
+        db_name = job_meta.get("db_name")
         pipe = self.client.pipeline()
         pipe.hset(
             job_key,
@@ -157,4 +201,8 @@ class OnboardingQueue:
             active_job_id = self.client.get(active_key)
             if active_job_id == job_id:
                 pipe.delete(active_key)
+        if db_name:
+            active_db_key = self._active_db_key(db_name)
+            if self.client.get(active_db_key) == job_id:
+                pipe.delete(active_db_key)
         pipe.execute()

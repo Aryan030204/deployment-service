@@ -4,11 +4,14 @@ import uvicorn
 from typing import Optional
 from fastapi import FastAPI, Header, HTTPException, status
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from services.onboarding_queue import DuplicateJobError, OnboardingQueue
 from shared.utils.encryption import encrypt
 from shared.utils.logger import get_logger
 from scripts.delete_tenant_logic import delete_tenant_logic
+from scripts.tenant_cleanup import brand_exists
+from services.workflow import tenant_db_name
 
 logger = get_logger("deployment-service.api")
 
@@ -46,12 +49,35 @@ async def onboard_tenant(
             detail="Invalid x-pipeline-key"
         )
 
+    # 2. Pre-flight: onboarding is only for brands with no existing resources, so a
+    #    failed job can safely roll back everything it touched. The worker re-checks.
     try:
-        # 2. Encrypt sensitive fields
+        existing = await run_in_threadpool(brand_exists, request.brand_id, tenant_db_name(request.brand_name))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+    except Exception as e:
+        logger.exception("Pre-flight brand existence check failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Could not verify that the brand is new: {e}",
+        )
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "status": "conflict",
+                "brand_id": request.brand_id,
+                "reasons": existing,
+                "message": "Brand already exists. Delete it first (DELETE /tenant/{brand_id}) to re-onboard.",
+            },
+        )
+
+    try:
+        # 3. Encrypt sensitive fields
         encrypted_client_id = encrypt(request.client_id)
         encrypted_client_secret = encrypt(request.client_secret)
         
-        # 3. Create payload
+        # 4. Create payload
         payload = {
             "brand_id": request.brand_id,
             "brand_name": request.brand_name,
@@ -68,7 +94,7 @@ async def onboard_tenant(
         if request.app_id_mapping:
             payload["app_id_mapping"] = json.dumps(request.app_id_mapping)
         
-        # 4. Enqueue onboarding job
+        # 5. Enqueue onboarding job
         queue = OnboardingQueue()
         job_id = queue.enqueue(payload)
         logger.info(f"Queued onboarding pipeline for {request.brand_name} with job_id={job_id}")

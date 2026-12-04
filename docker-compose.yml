@@ -10,6 +10,9 @@ services:
       - "8002:8001"
     env_file:
       - .env
+    environment:
+      # Must match the container side of the port mapping above.
+      - PORT=8001
     networks:
       - shared-net
   deployment-worker:
