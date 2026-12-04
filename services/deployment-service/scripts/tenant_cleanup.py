@@ -11,16 +11,15 @@ database name agree, so a rollback can never touch another brand's records.
 
 import os
 import re
-from contextlib import contextmanager
-from typing import Iterator, List, Optional
+from typing import List, Optional
 
 from shared.utils.logger import get_logger
+from scripts.mongo_utils import ARCH_DB_FALLBACK, arch_db as _arch_db, mongo_client as _mongo
 
 logger = get_logger("deployment-service.tenant-cleanup")
 
 PAGESPEED_DB = "pagespeed_brands"
 PAGESPEED_COLLECTION = "brands"
-ARCH_DB_FALLBACK = "arch-auth"
 
 # Schemas that must never be dropped, whatever a payload says.
 _PROTECTED_SCHEMAS = {"mysql", "information_schema", "performance_schema", "sys"}
@@ -76,31 +75,6 @@ def _mysql_connect(database: Optional[str] = None):
     if database:
         kwargs["database"] = database
     return mysql.connector.connect(**kwargs)
-
-
-@contextmanager
-def _mongo(uri_env: str) -> Iterator:
-    uri = os.getenv(uri_env)
-    if not uri:
-        yield None
-        return
-    from pymongo import MongoClient
-
-    client = MongoClient(uri, serverSelectionTimeoutMS=10000)
-    try:
-        yield client
-    finally:
-        client.close()
-
-
-def _arch_db(client):
-    """ARCH_DB_URI carries the db name; fall back to arch-auth when it doesn't."""
-    from pymongo.errors import ConfigurationError
-
-    try:
-        return client.get_default_database()
-    except ConfigurationError:
-        return client[ARCH_DB_FALLBACK]
 
 
 def _tenant_filter(brand_id, db_name: str, brand_name: Optional[str], strict: bool) -> dict:

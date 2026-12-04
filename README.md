@@ -70,6 +70,7 @@ Both routes require the header `x-pipeline-key: $PIPELINE_AUTH_HEADER`.
    ├─ 3  generate_speed_token.py      POST GET_SPEED_TOKEN_API → speed_key (stored encrypted)
    │                                  + upsert website_url into Mongo pagespeed_brands.brands
    ├─ 4  create_tenant_record.py      POST CREATE_TENANT_API  (→ Mongo arch-auth.tenants)
+   │                                  rds_proxy_endpoint copied from the newest tenant
    │                                  app_id_mapping derived from Shopify GraphQL if absent
    ├─ 5  create_pipelinecreds.py      POST CREATE_PIPELINECREDS_API (→ arch-auth.pipelinecreds)
    │                                  ── steps 4/5 are what make the tenant discoverable ──
@@ -165,7 +166,7 @@ All via environment (`.env` at repo root, loaded by `python-dotenv`).
 
 **Required:** `PIPELINE_AUTH_HEADER` (shared secret for both inbound and outbound calls),
 `PASSWORD_AES_KEY` (AES key, SHA-256 derived), `REDIS_URI`, `DB_HOST`, `DB_PASSWORD`, `DB_PORT`,
-`DB_USER`, `MASTER_DB`, `READ_REPLICA`, `API_VERSION`, `GET_BRANDS_API`, `CREATE_TENANT_API`,
+`DB_USER`, `MASTER_DB`, `API_VERSION`, `GET_BRANDS_API`, `CREATE_TENANT_API`,
 `CREATE_PIPELINECREDS_API`, `GET_SPEED_TOKEN_API`, `ARCH_DB_URI`, `SPEED_DB_URI`.
 
 **Tuning:** `PORT` (default 8000; compose sets 8001), `PARALLEL_WORKERS` (default 1), `NUM_OF_RETRIES` (default 0),
@@ -176,6 +177,10 @@ All via environment (`.env` at repo root, loaded by `python-dotenv`).
 **Cloning creds:** `MYSQL_ROOT_HOST` / `MYSQL_ROOT_USER` / `MYSQL_ROOT_PASSWORD` — step 2, rollback
 and deletion need CREATE/DROP DATABASE rights; they fall back to `DB_*` if unset.
 `TEMPLATE_DB` pins the schema source for step 2 (default: newest `master.brands` row).
+
+**Read replica:** step 4 copies `rds_proxy_endpoint` from the most recently added tenant in
+`arch-auth.tenants` (same idea as step 2's schema source). `READ_REPLICA` is only a fallback for
+the very first tenant.
 
 **Mongo:** `ARCH_DB_URI` should include the database name (e.g. `.../arch-auth?...`); if it
 doesn't, `arch-auth` is used.

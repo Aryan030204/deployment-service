@@ -23,7 +23,6 @@ load_dotenv(os.path.join(root_dir, ".env"))
 
 CREATE_TENANT_API = os.getenv("CREATE_TENANT_API")
 X_PIPELINE_KEY = os.getenv("PIPELINE_AUTH_HEADER")
-READ_REPLICA = os.getenv("READ_REPLICA")
 DB_HOST = os.getenv("DB_HOST")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 API_VERSION = os.getenv("API_VERSION")
@@ -33,7 +32,6 @@ def _missing_env_vars() -> list[str]:
     required = {
         "CREATE_TENANT_API": CREATE_TENANT_API,
         "X_PIPELINE_KEY": X_PIPELINE_KEY,
-        "READ_REPLICA": READ_REPLICA,
         "DB_HOST": DB_HOST,
         "DB_PASSWORD": DB_PASSWORD,
         "API_VERSION": API_VERSION,
@@ -54,7 +52,7 @@ def _build_payload(data: dict) -> dict:
         "brand_id": brand_name.upper(),
         "brand_num": brand_id,
         "shard_id": brand_name.lower(),
-        "rds_proxy_endpoint": READ_REPLICA,
+        "rds_proxy_endpoint": "",  # set in process_event from the latest tenant
         "database": brand_name.upper(),
         "db_host": DB_HOST,
         "user": "admin",
@@ -102,6 +100,7 @@ def create_tenant_record(payload: dict) -> bool:
 
 
 from scripts.shopify_utils import get_dynamic_app_id_mapping
+from scripts.mongo_utils import resolve_read_replica
 
 
 def process_event(data: dict) -> bool:
@@ -118,6 +117,15 @@ def process_event(data: dict) -> bool:
     if not tenant_payload.get("brand_num") or not tenant_payload.get("brand_id") or not tenant_payload.get("shop_name"):
         print("Missing required fields for tenant payload.")
         return False
+
+    # Same convention as step 2's schema source: copy the read replica from the most
+    # recently added tenant rather than a fixed env var.
+    try:
+        tenant_payload["rds_proxy_endpoint"] = resolve_read_replica()
+    except Exception as e:
+        print(f"Failed to resolve read replica from latest tenant: {e}")
+        return False
+    print(f"Using read replica {tenant_payload['rds_proxy_endpoint']} from latest tenant")
 
     ok = create_tenant_record(tenant_payload)
     if ok:

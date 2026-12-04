@@ -38,7 +38,7 @@ def ensure_workflow_payloads(event: dict) -> dict:
     tenant_payload = data.get("tenant_payload") or {
         "brand_id": brand_name_upper,
         "shard_id": brand_tag,
-        "rds_proxy_endpoint": _env("READ_REPLICA"),
+        "rds_proxy_endpoint": "",  # resolved in step 4 from the latest tenant
         "database": brand_name_upper,
         "db_host": _env("DB_HOST"),
         "brand_num": brand_id,
